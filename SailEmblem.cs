@@ -38,6 +38,8 @@ namespace SailEmblems
         private bool reported;             // this painting described in the log (or its failure)
         private bool framedSet;            // measured on the set sail (furled, the bones squeeze the cloth up)
         private Vector3 frameScale;
+        private float setSince = -1f;      // when the sail was last let out all the way, -1 while it is not
+        private int paintedLayout;         // the version of the cloth's layout our painting lies on (PaintJob.Relay)
 
         internal Texture PaintedTexture => pc.Painted;
         internal Texture CleanTexture => pc.Clean;
@@ -76,8 +78,18 @@ namespace SailEmblems
 
         private void LateUpdate()
         {
+            if (sail != null)
+            {
+                if (sail.currentUnroll < 0.999f) setSince = -1f;
+                else if (setSince < 0f) setSince = Time.time;
+            }
             Refresh();
         }
+
+        // Set all the way, and for long enough that the furl animation (played from currentUnroll a frame later) has let
+        // the whole cloth out. 1.1.x took 0.9 for set: at that point the bones still hold part of the cloth folded, and a
+        // gaff topsail measured on its way up kept a skewed patch in its pattern for good (players, via Кэп).
+        private bool FullySet => setSince >= 0f && Time.time - setSince >= 0.5f;
 
         private void OnDestroy()
         {
@@ -175,9 +187,13 @@ namespace SailEmblems
             }
             if (!repaint && FrameStale()) repaint = true;
             if (!repaint) return;
-            // Furled, and this kind of sail never seen set yet (a save loaded with the sails furled): its folded shape
-            // would give two small emblems on the first unfurl. Wait until it is set (PaintJob keeps set shapes).
-            if (sail.currentUnroll < 0.9f && !PaintJob.KnowsSetShape(slot.Renderer, ClothScale)) return;
+            // Not fully set, and this kind of sail never seen set yet (a save loaded with the sails furled or reefed): its
+            // folded shape would give the emblem twice, mirrored about the fold. Wait until it is set (PaintJob keeps set
+            // shapes). Up to 1.2.1 this waited only below 0.9 unrolled, the 1.1.x idea of "set": a save loaded with a
+            // sail reefed to 0.9-0.999 was painted on the folded cloth and kept the mirrored double (players).
+            if (!FullySet && !PaintJob.KnowsSetShape(slot.Renderer, ClothScale)) return;
+            // just let out all the way (or a save just loaded): wait the moment until it counts as set, not paint twice
+            if (sail.currentUnroll >= 0.999f && !FullySet) return;
             repaint = false;
             try
             {
@@ -252,7 +268,9 @@ namespace SailEmblems
         private bool FrameStale()
         {
             if (pc.Painted == null) return false;
-            if (!framedSet && sail.currentUnroll >= 0.9f) return true;
+            if (!framedSet && FullySet) return true;
+            // the cloth got a new layout (another sail of this kind was painted): ours lies on the old one
+            if (slot != null && slot.Renderer != null && PaintJob.LayoutOf(slot.Renderer.sharedMesh) != paintedLayout) return true;
             return (ClothScale - frameScale).sqrMagnitude > 1e-6f;
         }
 
@@ -275,7 +293,10 @@ namespace SailEmblems
             }
             // the plain canvas: for the studding sails, Sail Damage's patches (their weave showed the emblem, Кэп), the back
             bool wantClean = StuddingLink.Present || SailDamageLink.Present || State.FrontOnly;
-            job = PaintJob.Start(sail, slot.Renderer, source, sailColor, State, def, wantClean, out string why);
+            EmblemDef overDef = State.HasOver ? EmblemLibrary.Get(State.OverId) : null;
+            if (State.HasOver && overDef == null && !reported)
+                Plugin.Log.LogWarning("[Emblems] unknown emblem '" + State.OverId + "' over the pattern on " + sail.sailName + " (custom picture removed?), kept in the save");
+            job = PaintJob.Start(sail, slot.Renderer, source, sailColor, State, def, overDef, wantClean, FullySet, out string why);
             if (job == null)
             {
                 Plugin.Log.LogWarning("[Emblems] " + sail.sailName + ": " + why + ", it cannot be painted");
@@ -311,6 +332,14 @@ namespace SailEmblems
                 repaint = true;
                 return;
             }
+            if (PaintJob.LayoutOf(j.Mesh) != j.Layout)
+            {
+                // another sail of this kind gave the cloth a new layout meanwhile: this painting lies on the old one
+                repaint = true;
+                return;
+            }
+            if (j.NewUv != null) PaintJob.Relay(j, sail.sailName);
+            paintedLayout = PaintJob.LayoutOf(j.Mesh);
             bool frontOnly = j.State.FrontOnly && FrontLayer.Standard != null && !SailDamageLink.Draws(sail);
             pc.Apply(j, source, sailColor, frontOnly, sail.sailName);
             FrontSide = j.Geom.FrontSide;
